@@ -1,3 +1,4 @@
+import { useState } from "react";
 import PageTitle from "../../Utilities/PageTitle";
 import SectionTitle from "../../Utilities/SectionTitle";
 import Container from "../../Utilities/Container";
@@ -6,7 +7,7 @@ import useAuth from "../../Hooks/useAuth";
 import { useForm } from "react-hook-form";
 import useAxios from "../../Hooks/useAxios";
 import axios from "axios";
-import { useNavigate } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { toast } from "react-toastify";
 
 const Register = () => {
@@ -17,8 +18,10 @@ const Register = () => {
     logOut,
     setUser,
     setPreventAutoLogin,
+    isFirebaseConfigured,
   } = useAuth();
 
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const { register, handleSubmit, formState: { errors }, reset } = useForm();
   const axiosSecure = useAxios();
   const navigate = useNavigate();
@@ -28,56 +31,66 @@ const Register = () => {
   // ============================================
   const onSubmit = async (data) => {
     const { name, email, password, photo } = data;
+    const trimmedName = name.trim();
+    const trimmedEmail = email.trim();
 
+    setIsSubmitting(true);
     try {
-      // BLOCK auto-login from Firebase
-      setPreventAutoLogin(true);
-
-      const userCredential = await registerUser(email, password);
-      const user = userCredential.user;
-
       let photoURL = "";
 
-      // Upload profile photo (if any)
+      // Upload profile photo before account creation (if ImgBB key is configured)
       if (photo && photo[0]) {
-        const file = photo[0];
-        const formData = new FormData();
-        formData.append("image", file);
-
-        const imgbbURL = `https://api.imgbb.com/1/upload?key=${
-          import.meta.env.VITE_IMGBB_API_KEY
-        }`;
-
-        const imgRes = await axios.post(imgbbURL, formData);
-        photoURL = imgRes.data.data.url;
+        const imgbbKey = import.meta.env.VITE_IMGBB_API_KEY;
+        if (imgbbKey) {
+          try {
+            const formData = new FormData();
+            formData.append("image", photo[0]);
+            const imgbbURL = `https://api.imgbb.com/1/upload?key=${imgbbKey}`;
+            const imgRes = await axios.post(imgbbURL, formData);
+            photoURL = imgRes.data?.data?.url || "";
+          } catch (uploadError) {
+            console.warn("Image upload failed, continuing without photo:", uploadError.message);
+          }
+        }
       }
 
-      // Update Firebase profile
-      await updateUserProfile({ displayName: name, photoURL });
+      if (isFirebaseConfigured) {
+        setPreventAutoLogin(true);
 
-      // Save user to database
-      const userInfo = {
-        uid: user.uid,
-        name,
-        email,
-        photoURL,
-        role: "Student",
-        createdAt: new Date(),
-      };
-      await axiosSecure.post("/users", userInfo);
+        const userCredential = await registerUser(trimmedEmail, password);
+        const user = userCredential.user;
 
-      // LOG OUT — force user to be logged out after register
-      await logOut();
-      setUser(null);
-      setPreventAutoLogin(false);
+        await updateUserProfile({ displayName: trimmedName, photoURL });
+
+        const userInfo = {
+          uid: user.uid,
+          name: trimmedName,
+          email: trimmedEmail.toLowerCase(),
+          photoURL,
+          role: "Student",
+          createdAt: new Date(),
+        };
+        await axiosSecure.post("/users", userInfo);
+
+        await logOut();
+        setUser(null);
+        setPreventAutoLogin(false);
+      } else {
+        await registerUser(trimmedEmail, password, {
+          name: trimmedName,
+          photoURL,
+        });
+      }
 
       toast.success("Registration successful! Please log in.");
       reset();
       navigate("/login");
     } catch (error) {
       console.error(error);
-      toast.error(error.message);
+      toast.error(error?.message || "Registration failed");
       setPreventAutoLogin(false);
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -85,34 +98,38 @@ const Register = () => {
   // REGISTER WITH GOOGLE
   // ============================================
   const handleGoogleLogin = async () => {
+    setIsSubmitting(true);
     try {
-      // BLOCK auto-login
       setPreventAutoLogin(true);
 
       const userCredential = await signInWithGoogle();
       const user = userCredential.user;
 
-      const userInfo = {
-        uid: user.uid,
-        name: user.displayName,
-        email: user.email,
-        photoURL: user.photoURL,
-        role: "Student",
-        createdAt: new Date(),
-      };
+      if (isFirebaseConfigured) {
+        const userInfo = {
+          uid: user.uid,
+          name: user.displayName || "Student",
+          email: user.email,
+          photoURL: user.photoURL || "",
+          role: "Student",
+          createdAt: new Date(),
+        };
 
-      await axiosSecure.post("/users", userInfo);
+        await axiosSecure.post("/users", userInfo);
+        await logOut();
+        setUser(null);
+      }
 
-      await logOut();
-      setUser(null);
       setPreventAutoLogin(false);
 
       toast.success("Google registration successful! Please log in.");
       navigate("/login");
     } catch (error) {
       console.error(error);
-      toast.error(error.message);
+      toast.error(error?.message || "Google registration failed");
       setPreventAutoLogin(false);
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -178,17 +195,19 @@ const Register = () => {
 
             <button
               type="submit"
-              className="inline-flex justify-center items-center gap-2 mt-2 px-5 py-2.5 rounded-lg font-semibold shadow-soft bg-primary text-white transition-colors hover:bg-accent hover:text-primary"
+              disabled={isSubmitting}
+              className="inline-flex justify-center items-center gap-2 mt-2 px-5 py-2.5 rounded-lg font-semibold shadow-soft bg-primary text-white transition-colors hover:bg-accent hover:text-primary disabled:opacity-60"
             >
-              Register
+              {isSubmitting ? "Registering..." : "Register"}
             </button>
 
             <p className="-my-2 text-sm text-center">OR</p>
 
             <button
               type="button"
+              disabled={isSubmitting}
               onClick={handleGoogleLogin}
-              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 w-full rounded-lg font-semibold border border-primary text-primary bg-white transition-colors hover:bg-accent-content hover:text-white"
+              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 w-full rounded-lg font-semibold border border-primary text-primary bg-white transition-colors hover:bg-accent-content hover:text-white disabled:opacity-60"
             >
               <FcGoogle /> Register with Google
             </button>
@@ -196,9 +215,9 @@ const Register = () => {
 
           <p className="mt-4 text-center text-sm">
             Already have an account?{" "}
-            <a href="/login" className="text-accent font-semibold hover:underline">
+            <Link to="/login" className="text-accent font-semibold hover:underline">
               Login
-            </a>
+            </Link>
           </p>
         </div>
       </Container>
