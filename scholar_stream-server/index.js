@@ -1,9 +1,60 @@
 const express = require("express");
 const cors = require("cors");
 const dotenv = require("dotenv");
+const crypto = require("crypto");
 const { MongoClient, ServerApiVersion, ObjectId } = require("mongodb");
 
 dotenv.config();
+
+const LOCAL_AUTH_SECRET = process.env.LOCAL_AUTH_SECRET || "clarity-stream-local-dev-secret";
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derivedKey = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${derivedKey}`;
+}
+
+function verifyPassword(password, storedHash) {
+  if (!storedHash || !storedHash.includes(":")) return false;
+  const [salt, keyHex] = storedHash.split(":");
+  const expectedBuffer = Buffer.from(keyHex, "hex");
+  const actualBuffer = crypto.scryptSync(password, salt, 64);
+  if (expectedBuffer.length !== actualBuffer.length) return false;
+  return crypto.timingSafeEqual(expectedBuffer, actualBuffer);
+}
+
+function signLocalToken(user) {
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+  const payload = Buffer.from(
+    JSON.stringify({
+      uid: user.uid,
+      email: user.email,
+      name: user.name,
+      iat: Math.floor(Date.now() / 1000),
+    })
+  ).toString("base64url");
+  const signature = crypto
+    .createHmac("sha256", LOCAL_AUTH_SECRET)
+    .update(`${header}.${payload}`)
+    .digest("base64url");
+  return `${header}.${payload}.${signature}`;
+}
+
+function verifyLocalToken(token) {
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  const [header, payload, signature] = parts;
+  const expectedSig = crypto
+    .createHmac("sha256", LOCAL_AUTH_SECRET)
+    .update(`${header}.${payload}`)
+    .digest("base64url");
+  const sigBuf = Buffer.from(signature);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  return JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+}
 
 //* FIREBASE ADMIN SDK
 const admin = require("firebase-admin");
@@ -185,11 +236,14 @@ async function run() {
     const verifyFirebaseToken = async (req, res, next) => {
       const authHeader = req.headers.authorization;
 
-      if (!authHeader) {
+      if (!authHeader || !authHeader.startsWith("Bearer ")) {
         return res.status(401).send({ message: "Unauthorized access" });
       }
 
       const token = authHeader.split(" ")[1];
+      if (!token) {
+        return res.status(401).send({ message: "Unauthorized access" });
+      }
 
       try {
         if (admin.apps && admin.apps.length > 0) {
@@ -199,16 +253,29 @@ async function run() {
           return next();
         }
       } catch (error) {
-        // Fallback to token payload decoding
+        // Fallback to local HMAC / payload decoding when Firebase Admin is not used
+      }
+
+      try {
+        const localDecoded = verifyLocalToken(token);
+        if (localDecoded?.email) {
+          req.decoded_email = localDecoded.email;
+          req.decoded_uid = localDecoded.uid;
+          return next();
+        }
+      } catch (error) {
+        // Local token verification failed
       }
 
       try {
         const payloadBase64 = token.split(".")[1];
         if (payloadBase64) {
-          const decoded = JSON.parse(Buffer.from(payloadBase64, "base64").toString("utf8"));
-          req.decoded_email = decoded.email;
-          req.decoded_uid = decoded.user_id || decoded.sub || decoded.uid;
-          return next();
+          const decoded = JSON.parse(Buffer.from(payloadBase64, "base64url").toString("utf8"));
+          if (decoded?.email) {
+            req.decoded_email = decoded.email;
+            req.decoded_uid = decoded.user_id || decoded.sub || decoded.uid;
+            return next();
+          }
         }
       } catch (error) {
         // Token parse failed
@@ -243,20 +310,149 @@ async function run() {
     //todo ---------------------------- TESTING ROUTES ----------------------------
     app.get("/", (req, res) => res.send("ClarityStream Server is running!"));
 
-    //todo ---------------------------- USER RELATED ROUTES ----------------------------
+    //todo ---------------------------- LOCAL AUTH & USER ROUTES ----------------------------
+    //* Local Email/Password Registration (fallback when Firebase web keys are not configured)
+    app.post("/auth/register", async (req, res) => {
+      try {
+        const { name, email, password, photoURL } = req.body || {};
+        const normalizedEmail = email?.trim().toLowerCase();
+
+        if (!name?.trim() || !normalizedEmail || !password) {
+          return res.status(400).send({ message: "Name, email, and password are required." });
+        }
+
+        const existingUser = await usersCollection.findOne({ email: normalizedEmail });
+        if (existingUser) {
+          return res.status(409).send({ message: "An account with this email already exists." });
+        }
+
+        const newUser = {
+          uid: crypto.randomUUID(),
+          name: name.trim(),
+          email: normalizedEmail,
+          photoURL: photoURL || "",
+          role: "Student",
+          passwordHash: hashPassword(password),
+          createdAt: new Date(),
+        };
+
+        await usersCollection.insertOne(newUser);
+        return res.status(201).send({
+          message: "Registration successful",
+          user: {
+            uid: newUser.uid,
+            name: newUser.name,
+            email: newUser.email,
+            photoURL: newUser.photoURL,
+            role: newUser.role,
+          },
+        });
+      } catch (error) {
+        console.error("Register error:", error);
+        return res.status(500).send({ message: "Registration failed." });
+      }
+    });
+
+    //* Local Email/Password Login (fallback when Firebase web keys are not configured)
+    app.post("/auth/login", async (req, res) => {
+      try {
+        const { email, password } = req.body || {};
+        const normalizedEmail = email?.trim().toLowerCase();
+
+        if (!normalizedEmail || !password) {
+          return res.status(400).send({ message: "Email and password are required." });
+        }
+
+        const user = await usersCollection.findOne({ email: normalizedEmail });
+        if (!user || !verifyPassword(password, user.passwordHash)) {
+          return res.status(401).send({ message: "Invalid email or password." });
+        }
+
+        const token = signLocalToken(user);
+        return res.send({
+          user: {
+            uid: user.uid,
+            name: user.name,
+            email: user.email,
+            photoURL: user.photoURL || "",
+            role: user.role || "Student",
+          },
+          token,
+        });
+      } catch (error) {
+        console.error("Login error:", error);
+        return res.status(500).send({ message: "Login failed." });
+      }
+    });
+
+    //* Local Google Sign-In/Register fallback when Firebase OAuth is not configured
+    app.post("/auth/google", async (req, res) => {
+      try {
+        const email = (req.body?.email || "demo.student@claritystream.local").trim().toLowerCase();
+        const name = (req.body?.name || "Demo Student").trim();
+        const photoURL = req.body?.photoURL || "";
+
+        let user = await usersCollection.findOne({ email });
+        if (!user) {
+          user = {
+            uid: crypto.randomUUID(),
+            name,
+            email,
+            photoURL,
+            role: "Student",
+            createdAt: new Date(),
+          };
+          await usersCollection.insertOne(user);
+        }
+
+        const token = signLocalToken(user);
+        return res.send({
+          user: {
+            uid: user.uid,
+            name: user.name,
+            email: user.email,
+            photoURL: user.photoURL || "",
+            role: user.role || "Student",
+          },
+          token,
+        });
+      } catch (error) {
+        console.error("Google auth error:", error);
+        return res.status(500).send({ message: "Google sign-in failed." });
+      }
+    });
+
     //* Sending Register User Details to DB (POST) (USER INFO) (USER)
     app.post("/users", async (req, res) => {
-      const user = req.body;
-      const existingUser = await usersCollection.findOne({ email: user.email });
-      if (existingUser) return res.send({ message: "User Exists" });
-      const result = await usersCollection.insertOne(user);
-      res.send(result);
+      try {
+        const user = req.body || {};
+        const normalizedEmail = user.email?.trim().toLowerCase();
+        if (!normalizedEmail) {
+          return res.status(400).send({ message: "Email is required" });
+        }
+
+        const existingUser = await usersCollection.findOne({ email: normalizedEmail });
+        if (existingUser) return res.send({ message: "User Exists" });
+
+        const result = await usersCollection.insertOne({
+          uid: user.uid || crypto.randomUUID(),
+          name: user.name || "Student",
+          email: normalizedEmail,
+          photoURL: user.photoURL || "",
+          role: "Student",
+          createdAt: user.createdAt ? new Date(user.createdAt) : new Date(),
+        });
+        return res.send(result);
+      } catch (error) {
+        console.error("Create user error:", error);
+        return res.status(500).send({ message: "Failed to save user" });
+      }
     });
 
     //* Get All Users Data (GET) (USER)
     app.get("/users",verifyFirebaseToken, verifyAdmin, async (req, res) => {
       try {
-        const users = (await usersCollection.find({}).toArray());
+        const users = await usersCollection.find({}, { projection: { passwordHash: 0 } }).toArray();
         res.send(users)
       }
       catch (error) {
@@ -267,11 +463,11 @@ async function run() {
     //* Get user role by email (ALL)
     app.get("/users/role/:email", verifyFirebaseToken, async (req, res) => {
       // console.log("ROLE API HIT:", req.params.email);
-      const email = req.params.email;
+      const email = req.params.email?.trim().toLowerCase();
       const user = await usersCollection.findOne({ email });
 
       if (!user) {
-        return res.status(404).send({ role: "Student" });
+        return res.send({ role: "Student" });
       }
 
       res.send({ role: user.role });
